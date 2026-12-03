@@ -152,21 +152,23 @@ blockquote {
  pre,
  code {
    @include relative-font-size(0.9375);
-   border: 1px solid var(--secondary-color);
-   border-radius: 3px;
-   background-color: var(--code-background);
+   font-family: $mono-font-family;
+   background-color: color-mix(in srgb, var(--text-grey-color) 15%, transparent);
  }
 
  code {
-   padding: 1px 5px;
+   padding: 0.2em 0.4em;
+   border-radius: 4px;
  }
 
  pre {
-   padding: 8px 12px;
+   padding: 16px 20px;
    overflow-x: auto;
+   border-radius: 8px;
+   line-height: 1.6;
+   background-color: var(--code-bg-color);
 
    > code {
-     border: 0;
      padding-right: 0;
      padding-left: 0;
      background-color: transparent;

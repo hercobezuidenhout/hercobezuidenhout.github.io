@@ -4,6 +4,7 @@
 // Define defaults for each variable.
 
 $base-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol" !default;
+$mono-font-family: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace !default;
 $base-font-size: 16px !default;
 $base-font-weight: 400 !default;
 $small-font-size: $base-font-size * 0.875 !default;
@@ -24,8 +25,15 @@ $themes: (
    primary: #a0fdde,
    secondary: #03a56f,
    accent: #048656,
-   code-background: #eef,
-   text-grey: #80807d
+   code-bg: #d5d2ca,
+   code-keyword: #9a2298,
+   code-string: #015f3e,
+   code-comment: #59594f,
+   code-number: #715000,
+   code-func: #2a4db9,
+   code-type: #6b4900,
+   code-tag: #a02c25,
+   text-grey: #65655f
  ),
  dark: (
    text: #f2f7f4,
@@ -33,7 +41,14 @@ $themes: (
    primary: #025f40,
    secondary: #5afcc6,
    accent: #097a50,
-   code-background: #101c18,
+   code-bg: #0f0e0c,
+   code-keyword: #c678dd,
+   code-string: #98c379,
+   code-comment: #7f848e,
+   code-number: #d19a66,
+   code-func: #61afef,
+   code-type: #e5c07b,
+   code-tag: #e06c75,
    text-grey: #adadad
  ),
 );

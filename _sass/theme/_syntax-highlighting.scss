@@ -1,106 +1,99 @@
+@use "sass:color";
 @use "base" as *;
 
 .highlight {
-  background: var(--background-color);
   @extend %vertical-rhythm;
 
-  .highlighter-rouge & {
-    background: var(--background-color);
-  }
-
+  // Comments, prompts, output, whitespace
   .c,
   .cm,
-  .c1 {
-    color: var(--accent-color);
-    font-style: italic;
-  }
-
-  .cp,
+  .c1,
   .cs,
+  .cp,
   .gh,
   .go,
   .gp,
   .gu,
   .w,
   .bp {
-    color: var(--accent-color);
+    color: var(--code-comment-color);
   }
 
+  .c,
+  .cm,
+  .c1,
+  .cs {
+    font-style: italic;
+  }
+
+  // Keywords
   .k,
   .kc,
   .kd,
   .kp,
   .kr,
   .ow {
-    color: var(--accent-color);
-    font-weight: bold;
+    color: var(--code-keyword-color);
   }
 
+  // Numbers
   .m,
   .mf,
   .mh,
   .mi,
   .mo,
-  .il {
-    color: var(--accent-color);
+  .il,
+  .se {
+    color: var(--code-number-color);
   }
 
+  // Strings
   .s,
   .sb,
   .sc,
   .sd,
   .s1,
   .s2,
-  .se,
   .sh,
   .si,
   .sr,
   .ss,
-  .sx {
-    color: var(--accent-color);
+  .sx,
+  .dl {
+    color: var(--code-string-color);
   }
 
-  .na,
-  .nb,
-  .no,
-  .nv,
-  .vc,
-  .vg,
-  .vi,
-  .ni,
-  .nn {
-    color: var(--accent-color);
-  }
-
+  // Class names, types
   .nc,
   .kt {
-    color: var(--accent-color);
-    font-weight: bold;
+    color: var(--code-type-color);
   }
 
+  // Function and method names
   .ne,
   .nf {
-    color: var(--text-color);
-    font-weight: bold;
+    color: var(--code-func-color);
   }
 
+  // HTML tags
   .nt {
-    color: var(--accent-color);
+    color: var(--code-tag-color);
   }
 
+  // Errors
   .err {
-    color: var(--text-color);
-    background-color: var(--accent-color);
+    color: var(--code-tag-color);
   }
 
+  // Diff lines
   .gd {
-    color: var(--text-color);
-    background-color: var(--accent-color);
+    color: var(--code-tag-color);
+    background-color: color-mix(in srgb, var(--code-tag-color) 15%, transparent);
   }
 
   .gi {
-    color: var(--text-color);
-    background-color: var(--accent-color);
+    color: var(--code-string-color);
+    background-color: color-mix(in srgb, var(--code-string-color) 15%, transparent);
   }
 
   .ge {
