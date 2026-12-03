@@ -139,7 +139,6 @@ blockquote {
   border-left: 4px solid var(--secondary-color);
   padding-left: $spacing-sm * 0.5;
   @include relative-font-size(1.125);
-  letter-spacing: -1px;
   font-style: italic;
 
   > :last-child {

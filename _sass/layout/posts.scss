@@ -5,6 +5,11 @@
 /**
  * Posts
  */
+.post {
+  max-width: 68ch;
+  margin-inline: auto;
+}
+
 .post-header {
   margin-bottom: $spacing-sm;
 }
@@ -21,6 +26,16 @@
 
 .post-content {
   margin-bottom: $spacing-sm;
+  line-height: 1.7;
+
+  a {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+
+    &:visited {
+      color: color-mix(in srgb, var(--accent-color) 60%, var(--text-grey-color));
+    }
+  }
 
   h1, h2, h3, h4, h5, h6 {
     font-weight: 700;
@@ -31,6 +46,7 @@
   }
 
   h2 {
+    margin-top: 2em;
     @include relative-font-size(2);
 
     @include media-query($on-laptop) {
@@ -39,6 +55,7 @@
   }
 
   h3 {
+    margin-top: 1.5em;
     @include relative-font-size(1.625);
 
     @include media-query($on-laptop) {
@@ -47,14 +64,11 @@
   }
 
   h4 {
+    margin-top: 1.5em;
     @include relative-font-size(1.25);
 
     @include media-query($on-laptop) {
       @include relative-font-size(1.125);
     }
-  }
-
-  p {
-    @include relative-font-size(1);
   }
 }
