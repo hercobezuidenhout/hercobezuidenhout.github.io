@@ -70,9 +70,7 @@ The file is a real 1x1 PNG, decoded from a base64 constant and written to a temp
 
 ## Setting the scene
 
-The test needs a known world. It creates two users through the Auth emulator: `poster@test.local` and `witness@test.local`, same password. Then it signs out and seeds Firestore with elevated-ish direct writes. (No rules are involved for the seeding because the emulator suite is not running the app's rules for the test's own SDK writes? Actually the test uses the normal client SDK with the current unauthenticated state.)
-
-That is an important detail: after creating the two users, the test signs out. Writing the group, members, user docs, challenge and fines happens while signed out, which suggests the emulator in this test setup allowed it. I kept it that way because it made setup simple, and the rules are tested separately in `test/rules`. (Worth knowing: this is a test that exercises the app's logic and trigger behaviour, not the database rules.)
+The test needs a known world. It creates two users through the Auth emulator: `poster@test.local` and `witness@test.local`, same password. Then it signs out and seeds the group, its members, the user documents, the challenge and the fines directly with the Firestore SDK. This test is about the app's flow and the Function trigger, not about the rules. The rules have their own tests in `test/rules`.
 
 The seeded data:
 
