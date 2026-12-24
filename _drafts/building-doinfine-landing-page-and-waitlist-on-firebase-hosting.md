@@ -82,7 +82,7 @@ The landing page explains what Doinfine is in a few sentences and puts the waitl
 
 The privacy policy is the longer document. It is written for a South African audience and names the Protection of Personal Information Act (POPIA) as the law it follows. It covers what data is collected, who can see it (members of your groups), which Firebase services process it, the 30 day deletion window, and the rights users have under POPIA. The terms page is shorter.
 
-I updated both in commit `dd404ee` ("docs: update privacy policy, terms and article layout") so they match the app that actually shipped: moderation, the waitlist, and the SHA-256 and account deletion details.
+I updated both in commit `dd404ee` ("docs: update privacy policy, terms and article layout") so they match the app that actually shipped: moderation, the waitlist, and account deletion details.
 
 ## Small fixes on the way
 
