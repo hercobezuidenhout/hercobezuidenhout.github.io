@@ -4,7 +4,7 @@ title: "Building Doinfine: From Manual Uploads to a Release Pipeline"
 date: 2026-12-31
 categories: [doinfine]
 tags: [github-actions, fastlane, release, ios]
-excerpt: Uploading builds by hand gets old fast. Here is how Doinfine got one GitHub Actions workflow for tests, Google Play and TestFlight, including the Fastlane match problem that cost me an afternoon.
+excerpt: Uploading builds by hand gets old fast. Here is how Doinfine got one GitHub Actions workflow for tests, Google Play and TestFlight, including the Fastlane match basic auth secret.
 ---
 
 The first releases of Doinfine were manual. `flutter build appbundle`, open the Play Console, upload the `.aab`, write release notes, roll out to internal testing. On iOS, `flutter build ipa` on the Mac mini, drag the ipa into Transporter, wait for App Store Connect to process it, answer export compliance, add it to testers.
@@ -98,7 +98,7 @@ Steps:
    ```yaml
    run: echo "$HOME/.rbenv/versions/3.4.10/bin" >> "$GITHUB_PATH"
    ```
-   followed by `bundle install` in `ios/`. That was also part of commit `0a1aeb3`. On a self-hosted runner the Ruby is already installed with rbenv, and letting `ruby/setup-ruby` swap it out caused more trouble than it solved.
+   followed by `bundle install` in `ios/`. That was also part of commit `0a1aeb3`. On a self-hosted runner the Ruby is already installed with rbenv, so the job just adds it to `GITHUB_PATH` and installs the gems with `bundle install`.
 4. **Build config.** `flutter pub get` and `flutter build ios --config-only --no-codesign --build-number=$((GITHUB_RUN_NUMBER + 100))`. The `--config-only --no-codesign` step generates the Flutter config without building, and Fastlane's `build_app` does the actual archive and export with signing.
 5. **Upload to TestFlight.** `bundle exec fastlane beta` in `ios/`.
 
@@ -120,7 +120,7 @@ api_key = app_store_connect_api_key(
 )
 ```
 
-The App Store Connect API key is stored as a base64 `.p8` file in a secret. `in_house: false` was a fix in commit `9325938`. If you do not set it, or set it wrong, the key can be treated as an enterprise (in-house) key, and the App Store Connect calls fail in confusing ways.
+The App Store Connect API key is stored as a base64 `.p8` file in a secret. `in_house: false` was a fix in commit `9325938`. It tells Fastlane the key is a normal App Store Connect key, not an in-house (enterprise) key.
 
 Then `match` brings down the signing certificate and provisioning profile:
 
