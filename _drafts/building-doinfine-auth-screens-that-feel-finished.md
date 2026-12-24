@@ -69,7 +69,7 @@ The rules are the final word, but a form that lets you type a 150 character grou
 
 ## The design pass
 
-The auth screens were also the first screens to get the full "Tactile Minimal" treatment from `DESIGN.md`. The spec has a screen anatomy section for exactly these screens:
+The auth screens follow the "Tactile Minimal" design from `DESIGN.md`. The spec has a screen anatomy section for exactly these screens:
 
 - **Log in:** "Welcome back", email and password fields, "FORGOT PASSWORD?" on the label row, primary LOG IN, OR divider, secondary CREATE ACCOUNT.
 - **Create account:** "Create an account", email and password, primary CREATE ACCOUNT, secondary "Already have an account? Log In", legal text pinned to the bottom.
