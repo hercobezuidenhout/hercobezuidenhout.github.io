@@ -74,7 +74,7 @@ The rules cannot compare list-of-maps removal entry by entry. They can check the
 
 ## The reported posts screen
 
-The settings screen has a "Reported posts" entry. That screen runs the collection group query above and shows the posts the current user reported. Because the query only returns posts where the user is in `reportedBy`, the rules let the user read those posts even if they are no longer in the group (for example after leaving it). That is what the wildcard rule is for.
+The settings screen has a "Reported posts" entry. That screen runs the collection group query above and shows the posts the current user reported. Because the query only returns posts where the user is in `reportedBy`, the wildcard rule lets the user read those posts too, not only posts in groups they are still a member of. That is what the wildcard rule is for.
 
 In `PUBLISH.md` and the store forms, having a place to report content and a place to review what you reported is also part of the answer to the store review. The store does not see the code, it sees that the feature exists.
 
@@ -90,7 +90,7 @@ A small side effect of the subcollection design: the document id is the blocked 
 
 The settings screen has a "Blocked users" entry that lists the current user's blocked subcollection, and a way to unblock. `user_repository_firebase.dart` reads, blocks and unblocks through that subcollection.
 
-Why does blocking matter for a small friends app? At minimum, the store wants it. Beyond that, blocking a user removes content and fines involving them from what you see, and deleting your account also cleans up other users' entries that point to you, which is the `cleanupUserData` Cloud Function doing its job.
+Why does blocking matter for a small friends app? At minimum, the store wants it. And the block list is cleaned up from both sides: deleting your account removes your entries from other users' block lists through the `cleanupUserData` Cloud Function, which only the server can do.
 
 ## Why the rules matter so much here
 
