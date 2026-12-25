@@ -4,51 +4,153 @@ title: "Building Doinfine: Testing Security Rules with the Firebase Emulators"
 date: 2026-12-31
 categories: [doinfine]
 tags: [firebase, testing, security]
-excerpt: I wrote 18 rules tests against the Firestore and Storage emulators. They run in seconds and they caught the kind of mistakes that only show up when a rule says no.
+excerpt: The test setup in test/rules, the command to run it, and a sample Firestore and Storage rules test from Doinfine.
 ---
 
-Rules are code. That sentence sounds obvious when you write it down, but for the first weeks of Doinfine my Firestore rules were the one part of the project with no tests at all. The Dart tests covered what they could, the integration test covered a real flow, but the rules themselves? Nothing.
+On 18 December I added `test/rules` (commit `db4db78`: `test(rules): add emulator tests for Firestore and Storage rules`). There are 18 tests: 14 in `firestore.rules.test.js` and 4 in `storage.rules.test.js`. They run against the Firebase emulators, not the real project.
 
-If a rule is wrong, the app breaks, or worse, the app leaks. Both are the kind of thing you want to find before your friends install the app, not after.
+## Setup
 
-So on the 18th of December I added `test/rules`, and it turned into one of the highest value things I did all project.
+`test/rules/package.json`:
 
-## The tooling
+```json
+{
+  "name": "rules",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Firestore and Storage rules tests for Doinfine",
+  "type": "commonjs",
+  "scripts": {
+    "test": "cd ../.. && firebase emulators:exec --only firestore,storage \"node --test test/rules/firestore.rules.test.js test/rules/storage.rules.test.js\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^13.5.1"
+  }
+}
+```
 
-Firebase gives you `@firebase/rules-unit-testing`. It loads your rules files into the emulators, and lets you make calls as different users or as nobody at all, then assert whether each call succeeded or failed.
+Install and run from `test/rules`:
 
-The setup in `test/rules` is small:
+```sh
+npm install
+npm test
+```
 
-- A `package.json` with `@firebase/rules-unit-testing` 6 and `firebase` 13.
-- A `test` script that starts the emulators and runs Node's built-in test runner.
-- `storage.rules.test.js` for Storage.
-- `firestore.rules.test.js` for Firestore.
-
-The run command is:
+Or run the command directly from the repo root:
 
 ```sh
 firebase emulators:exec --only firestore,storage \
   "node --test test/rules/firestore.rules.test.js test/rules/storage.rules.test.js"
 ```
 
-The emulator ports come from `firebase.json`: Firestore on 8080, Storage on 9199. That is it. No credentials, no real project, no data to clean up afterwards.
+The emulator ports come from `firebase.json`: Firestore 8080, Storage 9199. Node's built-in test runner is used, with `node:test` and `node:assert/strict`.
 
-## How a test is put together
+## The test environment
 
-Before any test runs, `initializeTestEnvironment` loads the real `firestore.rules` and `storage.rules` from the repo root. It points at the local emulators and uses a fake project id, `doinfine-rules-test`.
+`initializeTestEnvironment` loads the real rules files from the repo root and points at the emulators. From `firestore.rules.test.js`:
 
-Before every test, the Firestore and Storage data is cleared, then a small world is seeded **with rules disabled**:
+```js
+before(async () => {
+  testEnv = await initializeTestEnvironment({
+    projectId: 'doinfine-rules-test',
+    firestore: {
+      host: '127.0.0.1',
+      port: 8080,
+      rules: readFileSync(resolve(__dirname, '../../firestore.rules'), 'utf8'),
+    },
+  });
+});
+```
 
-- `groups/g1/members/alice` with role `owner`
-- `groups/g1/members/bob` with role `member`
+Before each test the data is cleared and a small world is seeded with rules disabled, using `testEnv.withSecurityRulesDisabled`:
 
-Seeding with rules disabled is the trick that makes rule tests manageable. You can create the state you want to test without fighting the very rules under test.
+```js
+beforeEach(async () => {
+  await testEnv.clearFirestore();
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    await setDoc(doc(db, 'users/alice'), { name: 'Alice' });
+    await setDoc(doc(db, 'users/bob'), { name: 'Bob' });
+    await setDoc(doc(db, 'users/carol'), { name: 'Carol' });
+    await setDoc(doc(db, 'users/dave'), { name: 'Dave' });
+    await setDoc(doc(db, 'groups/g1'), { name: 'Group One' });
+    await setDoc(doc(db, 'groups/g1/members/alice'), {
+      userId: 'alice',
+      role: 'owner',
+      joinedAt: serverTimestamp(),
+    });
+    await setDoc(doc(db, 'groups/g1/members/bob'), {
+      userId: 'bob',
+      role: 'member',
+      joinedAt: serverTimestamp(),
+    });
+    await setDoc(doc(db, 'invites/i1'), {
+      groupId: 'g1',
+      groupName: 'Group One',
+      createdBy: 'alice',
+      createdByName: 'Alice',
+      expiresAt: null,
+      revokedAt: null,
+    });
+    await setDoc(doc(db, 'challenges/c1'), {
+      description: 'No coffee for a day',
+      value: 2,
+    });
+  });
+});
+```
 
-Then each test creates the callers it needs with `authenticatedContext('alice')` or `unauthenticatedContext()`, and asserts with `assertSucceeds` and `assertFails` around real reads and writes.
+Each test gets a caller with `testEnv.authenticatedContext('alice').firestore()` or `testEnv.unauthenticatedContext().firestore()`, then wraps real reads and writes in `assertSucceeds` and `assertFails`.
 
-## The Firestore tests
+## Sample Firestore test
 
-There are 14 tests in the Firestore file. The names read like a list of everything I was worried about:
+```js
+test('joining needs a valid invite for the group', async () => {
+  const dave = testEnv.authenticatedContext('dave').firestore();
+  await assertFails(
+    setDoc(doc(dave, 'groups/g1/members/dave'), {
+      userId: 'dave',
+      role: 'member',
+      joinedAt: serverTimestamp(),
+    }),
+  );
+  await assertFails(
+    setDoc(doc(dave, 'groups/g1/members/dave'), {
+      userId: 'dave',
+      role: 'member',
+      inviteId: 'missing',
+      joinedAt: serverTimestamp(),
+    }),
+  );
+  await assertSucceeds(
+    setDoc(doc(dave, 'groups/g1/members/dave'), {
+      userId: 'dave',
+      role: 'member',
+      inviteId: 'i1',
+      joinedAt: serverTimestamp(),
+    }),
+  );
+});
+```
+
+And the collection group query test. A collection group query does not match the nested member rule under `groups/{groupId}/members`, so it needs the wildcard rule. The test runs the real queries:
+
+```js
+test('collection group queries prove membership and reports', async () => {
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  await assertSucceeds(
+    getDocs(query(collectionGroup(bob, 'members'), where('userId', '==', 'bob'))),
+  );
+  await assertFails(
+    getDocs(query(collectionGroup(bob, 'members'), where('userId', '==', 'alice'))),
+  );
+  ...
+});
+```
+
+The 14 Firestore test names:
 
 - `unauthenticated users cannot read or write`
 - `users can read names but only write their own allowed fields`
@@ -65,30 +167,9 @@ There are 14 tests in the Firestore file. The names read like a list of everythi
 - `invites can be read by id and created by members only`
 - `challenges are read-only for signed-in users`
 
-Some of my favourite cases:
+## Storage tests
 
-**Creating a group and its owner in one batch.** The rule says the owner member document may only be created when the group document does not exist yet. So the test writes both in one batch and asserts it works. Without a test like that, you would not notice until a real user taps "Create group" and gets a permission error.
-
-**A non-member trying to promote themselves.** The rule that stops this is the `!exists(group)` check on the owner member create. The test proves it.
-
-**Joining by invite.** The test creates an invite, tries a non-member join with and without a valid invite, and checks that a valid invite for the right group works. This is the flow where the rules check three things in one go: the invite exists, it belongs to this group, and it is neither revoked nor expired.
-
-**Collection group queries.** This one is easy to get wrong in Firestore rules. A collection group query like "all members where userId is me" does not match the nested rule under `groups/{groupId}/members`. It needs its own wildcard rule. The test runs the real query as a user and confirms they only see their own memberships. Same for the reported posts query.
-
-**Approve, witness, report and unreport.** One long test goes through each allowed action and, importantly, tries the disallowed edits around it. Can the person being fined approve their own fine? No. Can the challenge poster witness their own challenge? No. Can a client set `paidBy` directly? No. Can you report the same post twice? No. Can you unreport a post that still has another report and set `reported` to false? No.
-
-Those are the rules I would have broken in a refactor without a test to catch it.
-
-## The Storage tests
-
-There are 4 tests in the Storage file:
-
-- `profile pictures: owner writes, any signed-in user reads`
-- `group pictures: only the owner writes`
-- `post media: members write images and videos, only the owner deletes`
-- `owner can delete all group files`
-
-A helper function uploads a string with a given content type:
+The Storage test file sets up both Firestore and Storage in `initializeTestEnvironment`, then clears both in `beforeEach` and seeds the members. The upload helper:
 
 ```js
 function upload(context, path, contentType, data = 'test') {
@@ -96,24 +177,35 @@ function upload(context, path, contentType, data = 'test') {
 }
 ```
 
-The tests check the rules I care about. A user can upload `users/alice/profile.jpg` but not a `text/plain` file, and not to someone else's folder. A non-member cannot upload a post image. A member can upload `groups/g1/posts/p1/0.jpg` and `1.mp4` but not `bad.jpg` or a `.txt` file. A non-owner member cannot delete a post image, but the owner can. And the owner can delete group files.
+Sample test:
 
-Because Storage rules call `firestore.exists()` and `firestore.get()`, these tests also exercise the cross-service link between Storage rules and Firestore member documents. If the member document is missing, the owner check fails. That is exactly the behaviour the app relies on when it deletes Storage files before Firestore documents.
+```js
+test('profile pictures: owner writes, any signed-in user reads', async () => {
+  const alice = testEnv.authenticatedContext('alice');
+  const bob = testEnv.authenticatedContext('bob');
+  const anon = testEnv.unauthenticatedContext();
+  await assertSucceeds(upload(alice, 'users/alice/profile.jpg', 'image/jpeg'));
+  await assertFails(upload(bob, 'users/alice/profile.jpg', 'image/jpeg'));
+  await assertFails(upload(alice, 'users/alice/profile.jpg', 'text/plain'));
+  await assertFails(upload(alice, 'users/alice/other.jpg', 'image/jpeg'));
+  await assertSucceeds(
+    bob.storage().ref('users/alice/profile.jpg').getMetadata(),
+  );
+  await assertFails(anon.storage().ref('users/alice/profile.jpg').getMetadata());
+});
+```
 
-## What the tests gave me
+The four Storage tests:
 
-Speed is the first thing. The suite runs in seconds against the emulators, with no network and no cleanup.
+- `profile pictures: owner writes, any signed-in user reads`
+- `group pictures: only the owner writes`
+- `post media: members write images and videos, only the owner deletes`
+- `owner can delete all group files`
 
-Confidence is the second. The rules changed a lot in those last two weeks, like the fix that let a user get their own missing membership. Every change came with a new test or an extended one. The suite grew with the rules.
+Because the Storage rules call `firestore.exists()` and `firestore.get()`, these tests also exercise the link between Storage rules and the member docs in Firestore.
 
-The third thing is documentation. Reading test names tells you the security model of the app faster than reading the rules file does. "blocked users are private to their owner". "joining needs a valid invite for the group". That is the product's security story in one screen.
+## Conclusion
 
-## The catch
-
-Tests only test what you write. I wrote tests for the things I thought of. The rules are the contract, but the contract is only as good as my imagination on the day.
-
-Still, 18 tests is infinitely more than zero. And the next time I touch `firestore.rules` or `storage.rules`, I will know within seconds if I broke something.
-
-That is worth the hour it took to set up.
+The whole suite is one `package.json`, two test files and one emulator command. Every rule change gets a test, and the test names read as documentation for the security model.
 
 Cheers!
