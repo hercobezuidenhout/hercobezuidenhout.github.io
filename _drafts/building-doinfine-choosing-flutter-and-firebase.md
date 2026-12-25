@@ -1,66 +1,116 @@
 ---
 layout: post
-title: "Building Doinfine: Choosing Flutter and Firebase"
+title: "Building Doinfine: Flutter and Firebase Project Setup"
 date: 2026-12-27
 categories: [doinfine]
 tags: [flutter, firebase]
-excerpt: Why Doinfine is a Flutter app on top of Firebase, what the product actually is, and what that choice felt like on day one.
+excerpt: The stack, package versions and Firebase services Doinfine uses, with the files that set them up.
 ---
 
-I have been writing about Doinfine since the very first post on this blog. In "Hello World" I called it one of my flagship projects. What I did not say back then was how much of it I would end up learning by building it.
+Doinfine is a game for close friend circles. You create a group, invite your friends and fine each other for small things. The fined person clears the fine by completing a challenge, like ten push-ups or a parkrun. There is no money in the product.
 
-Doinfine is a playful accountability game for close friend circles. You make a group, you invite your friends, and you fine each other for small things. Losing the padel match. Spilling a drink. Then the person who got fined clears the fine by completing a challenge, like ten push-ups or a parkrun. There is no money anywhere in the product. It is not a housemate expense app and it is not a debt tracker. It is just a game friends play with each other.
+The first commit, `init: Flutter application`, was on 26 October 2026. By 24 December there were 94 commits, and the app was on Google Play internal testing, TestFlight and Firebase Hosting.
 
-That sounds simple, and the first commit was on the 26th of October 2026. By the 24th of December the app was live on Google Play internal testing and on TestFlight, with a static website and invite links running on Firebase Hosting. There are 94 commits between those two dates. This series is my attempt to write down everything I learned in that stretch while it is still fresh.
+This series follows the build in order. This post covers the stack and the project setup.
 
-## Why Flutter
+## The stack
 
-I wanted one codebase for Android and iOS. The app is for friends, and friends do not all carry the same phone. There is also a very practical reason: I am one person building this. I cannot maintain two native apps and a backend on my own in the evenings.
-
-Flutter gave me a shared UI layer, a single language (Dart) and a strong set of official packages for the things I needed: authentication, a database, file storage, routing, sharing, QR codes and video playback. I pinned Flutter at the stable channel, and the project ended up on Flutter 3.47.1 with Dart 3.13.1 by the time of the first release.
-
-One thing that mattered to me from the start is that the app should feel native on both platforms. That is why the design work later stuck almost entirely to out-of-the-box Flutter components, with my own theme on top. No custom rendering engines, no weird gesture libraries. More on that in a later post.
-
-## Why Firebase
-
-I wanted a backend that did not need a backend. That is the honest version.
-
-Firebase gave me:
-
-- **Firebase Authentication** for accounts, email verification, password resets and account deletion triggers.
-- **Cloud Firestore** for profiles, groups, invites, fines and challenge activity.
+- **Flutter** for one Android and iOS codebase, in Dart.
+- **Firebase Authentication** for accounts.
+- **Cloud Firestore** for profiles, groups, invites, posts and challenges.
 - **Cloud Storage for Firebase** for profile pictures, group pictures and post media.
-- **Cloud Functions** for the handful of jobs that a client must never be trusted to do.
-- **Firebase Hosting** for the website, the join page and the deep-link association files.
+- **Cloud Functions** for server-side work.
+- **Firebase Hosting** for the landing page, join page and deep-link files.
 
-The dependencies tell the story of the app: `firebase_core` 5.1.0, `firebase_auth` 7.0.1, `cloud_firestore` 7.1.0, `firebase_storage` 14.0.1, plus `go_router` 18.1.1 and `provider` for routing and dependency injection. Later came `image_picker` 1.2.4, `video_player` 2.14.1, `qr_flutter`, `share_plus` and `url_launcher`.
+The versions at the end of the project were Flutter 3.47.1 and Dart 3.13.1 on the stable channel. `pubspec.yaml` sets the Dart SDK constraint to `^3.12.2`.
 
-What I did not realise at the start is how much of the work would go into the seams. Making sure a user can only read groups they belong to. Making sure a deleted group does not leave invites behind. Making sure an invite link still works if you install the app after you tap the link. That is where the real lessons were, and most of the posts in this series are about those seams.
+## Packages
 
-## What Doinfine became
+The dependencies in `pubspec.yaml`:
 
-By the end of the year, the feature list was:
+```yaml
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  firebase_core: ^5.1.0
+  provider: ^6.1.5+1
+  go_router: ^18.1.1
+  firebase_auth: ^7.0.1
+  logging: ^1.3.0
+  cloud_firestore: ^7.1.0
+  qr_flutter: ^4.1.0
+  share_plus: ^13.3.1
+  firebase_storage: ^14.0.1
+  path: ^1.9.1
+  image_picker: ^1.2.4
+  mime: ^2.1.0
+  video_player: ^2.14.1
+  material_symbols_icons: ^4.2960.0
+  url_launcher: ^6.3.3
+```
 
-- Email and password accounts with verification, password reset, change password and change email
-- Onboarding that creates your name and your first group
-- Groups with members, ownership, group pictures and invite links plus QR codes
-- Fines with photos or videos attached, approvals by other members
-- Challenges with photo or video proof, a witness step, and fine payment handled by a Cloud Function
-- Moderation with reporting and blocking
-- Account deletion with cleanup of all user data
-- A public landing page with a waitlist, a join page, a privacy policy and terms
-- An internal release pipeline for Google Play and TestFlight
+Dev dependencies include `flutter_test`, `integration_test`, `image_picker_platform_interface: ^2.11.2` for the fake image picker in the integration test, `flutter_lints: ^6.0.0`, `flutter_launcher_icons: 0.14.4` and `flutter_native_splash: ^2.4.8`.
 
-That is a lot for a few weeks of spare time, and I could not have done it without the boring parts being quick. Choosing the stack was the easiest decision of the whole project. Living with the consequences of it was the interesting part.
+The app version in `pubspec.yaml` is `1.0.0+1`.
 
-## What I would tell myself on day one
+## App entry point
 
-Two things.
+`lib/main.dart` initialises Firebase, then wraps the app in the providers from `lib/config/dependencies.dart`:
 
-First, the stack does not remove the need for a data model. You still have to think about documents, subcollections and who can read what. If anything, Firestore rules force you to think about it earlier than a traditional backend would.
+```dart
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  runApp(MultiProvider(providers: providers, child: const MainApp()));
+}
+```
 
-Second, pick something you can ship alone. Flutter and Firebase let me go from an empty repository to a tested app on two stores in two months of evenings. That is worth more than picking the "best" tool for each layer.
+`MainApp` is a `MaterialApp.router`. It uses `AppTheme.light` and `AppTheme.dark` with `ThemeMode.system`, the `AppLocalizationDelegate`, and `router(context.read())` from `lib/routing/router.dart`.
 
-The rest of this series goes in build order, from the architecture I wrote down as hard rules, through the data model and the security rules, the Cloud Functions, the invite links, testing against emulators, account deletion, the design system, getting through the app stores, and finally the release pipeline.
+The Firebase project id is `doinfine-v0`. The Android application id is `app.doinfine.mobile`. Both are in `firebase.json` and `android/app/build.gradle.kts`.
+
+## Firebase configuration
+
+`firebase.json` configures hosting, Firestore, Storage, Functions and the local emulators. The emulator ports are:
+
+- Auth: 9099
+- Firestore: 8080
+- Storage: 9199
+- Functions: 5001
+
+The emulator UI is disabled with `"enabled": false`, and `singleProjectMode` is on.
+
+`firestore.indexes.json` holds the indexes. `firestore.rules` and `storage.rules` hold the security rules. `functions/` holds the TypeScript Cloud Functions.
+
+## Commands
+
+These are the commands the repo uses. They are the same ones in the GitHub Actions workflow, the test README and `PUBLISH.md`:
+
+```sh
+flutter pub get
+flutter analyze
+flutter test
+```
+
+Build commands from `PUBLISH.md`:
+
+```sh
+flutter build appbundle
+flutter build ipa
+```
+
+Emulator tests (details in the testing posts):
+
+```sh
+npm --prefix functions install
+npm --prefix functions run build
+firebase emulators:exec --project doinfine-v0 --only auth,firestore,storage,functions \
+  "flutter test integration_test/challenge_flow_test.dart -d <device-id>"
+```
+
+## Conclusion
+
+The stack is Flutter on top of Firebase, pinned by the versions in `pubspec.yaml`, with one Firebase project for the app, the functions and the hosting site. The rest of the series covers the architecture, data model, rules, functions, tests and releases.
 
 Cheers!
