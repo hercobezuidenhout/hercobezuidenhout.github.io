@@ -1,104 +1,110 @@
 ---
 layout: post
-title: "Building Doinfine: Account Deletion and Privacy"
+title: "Building Doinfine: Account Deletion and Privacy Policy"
 date: 2026-12-31
 categories: [doinfine]
 tags: [firebase, privacy, popia]
-excerpt: Both app stores require in-app account deletion. Doing it properly meant cleaning up Auth, Firestore, Storage, other users' block lists and reports, and writing a real POPIA privacy policy.
+excerpt: The delete account screen, the cleanupUserData Cloud Function that removes a user from every collection and other users' data, and the POPIA privacy policy on Firebase Hosting.
 ---
 
-"Delete account" sounds like one button and one `delete()` call. Then you look at your data model and realise your user is spread across six places, some of them inside other people's documents.
+Account deletion needs two things: a way to delete the Auth account in the app, and a way to remove the user's data everywhere else. Commit `3f46bf6` added the delete account screen and `f082b1e` added the `cleanupUserData` function, both on 17 December.
 
-Doinfine needed account deletion for two reasons. Apple requires any app that lets you create an account to let you delete it in the app. Google requires the same, plus a web link. And since Doinfine is aimed at South African users, there is also the Protection of Personal Information Act (POPIA) to think about, including a privacy policy that says what happens to your data and how to contact the responsible person.
+## The app side
 
-The profile delete screen and the `cleanupUserData` Cloud Function came on the 17th of December (`feat(profile): add delete account screen`, `feat(functions): clean up user data on account delete`). The privacy and terms pages came on the 22nd.
+`lib/ui/profile/delete/` holds `DeleteAccountScreen` and `DeleteAccountViewModel`. The screen asks the user to type their email and current password. The email must match `viewModel.currentEmail`. On submit it calls `deleteAccount.execute(_password.text)`.
 
-## Why a Cloud Function
+`lib/data/repositories/auth/auth_repository.dart`:
 
-The delete screen signs the user out and deletes their Auth account. Firebase Auth deleting a user triggers an Auth `onDelete` Cloud Function. Everything else happens there.
+```dart
+Future<Result<void>> deleteAccount({required String password}) async {
+  final user = _firebaseAuth.currentUser;
+  if (user == null) {
+    return Result.error(Exception('No signed in user'));
+  }
+  final email = user.email;
+  if (email == null) {
+    return Result.error(Exception('No email for signed in user'));
+  }
+  try {
+    await _reauthenticate(
+      user: user,
+      email: email,
+      password: password,
+    );
+    await user.delete();
+    _log.info('Account deleted for $email');
+    return Result.ok(null);
+  } on firebase.FirebaseAuthException catch (e) {
+    _log.warning('Account deletion failed: ${e.code}');
+    return Result.error(e);
+  } catch (e) {
+    _log.severe(e.toString());
+    return Result.error(e as Exception);
+  } finally {
+    notifyListeners();
+  }
+}
+```
 
-Why not the client? Two reasons. First, rules do not let a user delete posts they did not create, or invite documents, or their own user document. Second, deleting a user means touching documents in other people's data, like removing their uid from other users' block lists and from `reportedBy` lists on posts. Only the Admin SDK can do that.
+`_reauthenticate` uses `EmailAuthProvider.credential(email: email, password: password)` and `reauthenticateWithCredential`. Deleting the Auth user triggers the `cleanupUserData` Auth `onDelete` function.
 
-`cleanupUserData` runs with a 540 second timeout and `failurePolicy: true` so it retries if something fails.
+## The Cloud Function
 
-## What gets deleted
+`cleanupUserData` runs with a 540 second timeout and `failurePolicy: true`. It deletes:
 
-The list of places a user exists:
+- `users/{uid}/blocked` docs and `users/{uid}`
+- Storage prefix `users/{uid}/`
+- every membership from `collectionGroup("members").where("userId", "==", uid)`
+- `users/{otherUid}/blocked/{uid}` for every user doc
+- the uid from `reportedBy` and the matching entry from `reports` on posts the user reported
+- invites where `createdBy` is the uid
 
-- `users/{uid}`: the profile document
-- `users/{uid}/blocked`: the user's block list subcollection
-- `users/{uid}/` files: the profile picture
-- `groups/{groupId}/members/{uid}`: a membership document in every group the user joined
-- posts the user created, was fined in, approved or witnessed
-- reports the user made on posts
-- invites the user created
-- other users' `blocked` subcollections that contain the user's uid
+For each group membership:
 
-That last one is easy to forget. If Alice blocked Bob and Bob deletes his account, Alice's block list still holds a document for Bob's uid. That is personal data about Bob, so it goes too. The Cloud Function loops over every user document and deletes `users/{theirUid}/blocked/{deletedUid}`.
+- If other members remain: delete posts where `issuedBy`, `metadata.issuedTo` or `metadata.paidBy` is the uid, delete their media files, and remove the uid from `metadata.approvedBy` and `metadata.witnessedBy` on the remaining posts. Then delete the membership doc.
+- If the user is the last member: `deleteGroup` deletes the Storage prefix `groups/{groupId}/`, the invites, the other member docs, the posts and the group doc.
 
-Reports are similar. If a user reported a post, their report entry and their uid in `reportedBy` come off the post, and `reported` is set to true only if someone else still reports it.
+The full code and the batch size of 450 are in the Cloud Functions post. If any step fails, the function collects the errors and throws `Cleanup failed for <n> step(s): <details>` so the retry policy runs it again.
 
-## Groups: two cases
+The client cannot do any of this. Rules deny deleting the user doc and invites, and only the server can write to another user's `blocked` subcollection.
 
-The membership loop is where the logic gets interesting. For every group the user belongs to:
+## Privacy policy and terms
 
-**Other members remain.** The function deletes the posts the user created, was fined in (`metadata.issuedTo`) or paid (`metadata.paidBy`), along with their media files in Storage. Then it removes the user's uid from `metadata.approvedBy` and `metadata.witnessedBy` lists on the remaining posts, so no post keeps pointing at a user who no longer exists. The user's membership document is deleted.
+The pages are `hosting/public/privacy.html` and `hosting/public/terms.html`, deployed with the site. Commit `dd404ee` updated both; the privacy page says "Last updated: December 22, 2026".
 
-**The user is the last member.** The whole group is deleted. That means the Storage prefix `groups/{groupId}/`, the invites for the group, the other member documents, the posts, and the group document. Nothing is left behind.
+The policy covers:
 
-Deleting documents is done in batches of 450, which stays under Firestore's 500-write batch limit. Storage cleanup uses `getFiles({ prefix })` and deletes each file with `ignoreNotFound: true`, so running the cleanup twice does not fail.
-
-Each group is wrapped in its own try/catch. One problem in one group does not stop the rest. Errors are logged and collected, and at the end, if any errors remain, the function throws one summary error like:
-
-`Cleanup failed for N step(s): ...`
-
-The retry policy then runs the function again. Idempotency matters here: deleting a document that is already gone should not throw.
-
-## Old data
-
-The `cleanupUserData` function also scans the old `blockedUsers` array on user documents so old data gets cleaned. It first deletes the user's own `blocked` subcollection, then the user document, then the Storage prefix, then memberships, then other users' block entries, then reports, then invites.
-
-The logging is decent too. It logs something like "cleanupUserData started" with the uid and the number of groups, and "Group cleaned" or "Group deleted" per group, plus warnings with the error message when something fails.
-
-## The delete account screen
-
-On the app side, there is a delete account screen in profile. It warns that deletion is permanent, then calls the auth repository to delete the account. The user is signed out and sent back to login.
-
-The privacy policy points to both paths: in-app under account settings, or by emailing support@doinfine.app if someone cannot use the app. That is what the stores look for: an in-app path and a web path.
-
-## The privacy policy
-
-The policy lives at `hosting/public/privacy.html` on the Doinfine Hosting site. I wrote it for South Africa and POPIA, not copied from a US template.
-
-Some of the things it says:
-
-- The responsible party is Herco Bezuidenhout, trading as Doinfine, with an email address and a postal address, and an appointed Information Officer.
-- What is collected: account info, profile name, group info, content you create (fines, challenges, photos and videos), technical data, usage data, diagnostics, and support emails.
-- Who can see what: members of your groups can see your name, membership and the content in that group, including fines about you and media. Anyone with an invite link or QR code can see the group name and who invited them, and may join. That is why it warns to share invites only with people you trust.
-- Photos and videos may include other people, so only post what you have the right to share.
-- The service uses Google Firebase: Auth, Firestore, Storage, Hosting, plus Analytics, Crashlytics and Performance Monitoring. It also notes international transfers outside South Africa with POPIA safeguards.
-- Data breach notification: tell affected users as soon as reasonably possible and report to the Information Regulator of South Africa.
-- POPIA rights: access, correction, deletion, objection, withdrawing consent, complaining to the Information Regulator.
-- Account deletion within 30 days, with a note that backup copies and diagnostic data can take longer under Google's retention periods (Firebase Authentication backups up to 180 days).
+- Responsible party: Herco Bezuidenhout, trading as Doinfine, with an email address, a postal address and an appointed Information Officer.
+- Data collected: account info, profile name, group info, content (fines, challenges, photos, videos), technical data, usage data, diagnostic data and support emails.
+- What others can see: members of your groups see your name, membership and group content; anyone with an invite link or QR code can see the group name and who invited them, and may join.
+- Processors: Firebase Authentication, Cloud Firestore, Cloud Storage, Firebase Hosting, Google Analytics for Firebase, Firebase Crashlytics and Firebase Performance Monitoring.
+- International transfers outside South Africa, data breach notification to the Information Regulator of South Africa, and POPIA rights.
+- Account deletion: in the app under account settings, or by emailing support@doinfine.app. Data is deleted within 30 days; backups and diagnostics can take longer under Google's retention periods, up to 180 days for Firebase Authentication backups.
 - The service is not for children under 18.
-- Users outside South Africa access it on their own initiative.
 
-The terms page is shorter and sits next to it at `terms.html`.
+## Signup agreement
 
-## Signup now requires agreement
+Commit `0d0b502` (`feat: require policy agreement on signup`) added a checkbox to `lib/ui/auth/signup/widgets/signup_screen.dart`. The submit button is disabled until `_acceptedTerms` is true:
 
-On the 22nd of December I added a change: signup requires agreeing to the privacy policy and terms before you can create an account. Commit `0d0b502` ("feat: require policy agreement on signup") touched `signup_screen.dart`, the localization file, `pubspec.yaml` and the Android manifest. Requiring agreement is another thing the stores look for, and it makes the policy part of the product instead of a link in the footer.
+```dart
+bool _acceptedTerms = false;
+```
 
-## The store questions
+```dart
+void _submit() {
+  if (!_acceptedTerms) return;
+  if (!_formKey.currentState!.validate()) return;
+  widget.viewModel.createAccount.execute((
+    _email.text.trim(),
+    _password.text,
+  ));
+}
+```
 
-Both stores ask about data collection and deletion. Google Play has a Data safety form where you list what data you collect, whether it is encrypted in transit (Firebase does HTTPS by default), and whether users can request deletion. Apple asks about privacy practices and needs the privacy policy URL.
+The terms and privacy links open `https://<inviteHost>/terms.html` and `/privacy.html` with `url_launcher` in `LaunchMode.externalApplication`. `AppConfig.inviteHost` is in `lib/config/app_config.dart`.
 
-Having a real policy that matches the data model made those forms much easier to fill in. I knew exactly which data existed because I had just written the rules and the cleanup function for it.
+## Conclusion
 
-## What I took away
-
-Account deletion is a data model audit. It forced me to list every place a user id appears, including inside other users' data. The Cloud Function is not that long, but it is one of the most important pieces in the project, because it is the promise that leaving is possible.
-
-And a privacy policy is not a legal decoration. Mine describes what the app actually does, including the part about invite links letting people join a group. That honesty is better for users, and it makes the store forms answer themselves.
+Deleting an account is deleting the Auth user, which triggers `cleanupUserData` to clean every collection and other users' documents. The rules and the policy both point to the same paths, and the policy lives on the Hosting site at a public URL.
 
 Cheers!
