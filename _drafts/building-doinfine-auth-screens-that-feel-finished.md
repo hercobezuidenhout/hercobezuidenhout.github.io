@@ -1,15 +1,13 @@
 ---
 layout: post
-title: "Building Doinfine: Auth Screens That Feel Finished"
+title: "Building Doinfine: Password Reset, Email Verification and Profile Settings"
 date: 2026-12-31
 categories: [doinfine]
 tags: [flutter, firebase-auth]
-excerpt: Login and signup are easy. The work is in the account states people actually get stuck in: forgotten passwords, unverified emails, changing your email, and editing your profile.
+excerpt: The auth repository methods, screens and routes for password reset, email verification, change password, change email, profile edit and account settings.
 ---
 
-Login and signup are the first thing I built. Commits on the 26th and 31st of October and early November cover the first pass: Firebase auth, login screen, sign up page, onboarding with a name, create a group and create an invite.
-
-Then it sat there for a while. On the 17th of December I came back to it and spent a whole day filling in all the account states a real user hits. The commits tell the story:
+The first login and signup commits were on 26 October 2026. On 17 December I added the rest of the account flows. The commits that day:
 
 - `feat(auth): add password reset email to auth repository`
 - `feat(auth): add forgot password screen and route`
@@ -24,69 +22,124 @@ Then it sat there for a while. On the 17th of December I came back to it and spe
 - `feat(auth): improve login and sign up form experience`
 - `feat(onboarding): add guidance and validation to onboarding screens`
 
-That list is the real lesson of this post. The happy path was done in October. The polish took another day and made the app feel finished.
+Each screen is a View and a ViewModel under `lib/ui/auth/` or `lib/ui/profile/`. Each repository method returns `Result<void>`.
 
-## Forgot password
+## Password reset
 
-A password reset is a method on the auth repository that sends Firebase Auth's reset email for an address. The forgot password screen takes the email, calls the repository through a Command, and shows the state of the action: loading, error or done.
+`sendPasswordResetEmail` in `lib/data/repositories/auth/auth_repository.dart` calls `_firebaseAuth.sendPasswordResetEmail(email: email)`. If Firebase returns `user-not-found`, it still returns `Result.ok(null)`:
 
-Nothing fancy. But without it, a user who forgets their password has no way back in, and support email becomes the only option.
+```dart
+Future<Result<void>> sendPasswordResetEmail({required String email}) async {
+  try {
+    await _firebaseAuth.sendPasswordResetEmail(email: email);
+    _log.info('Password reset email sent to $email');
+    return Result.ok(null);
+  } on firebase.FirebaseAuthException catch (e) {
+    if (e.code == 'user-not-found') {
+      _log.info('Password reset requested for unknown email $email');
+      return Result.ok(null);
+    }
+    _log.warning('Password reset failed: ${e.code}');
+    return Result.error(e);
+  } catch (e) {
+    _log.severe(e.toString());
+    return Result.error(e as Exception);
+  } finally {
+    notifyListeners();
+  }
+}
+```
+
+The screen is `lib/ui/auth/forgot_password/widgets/forgot_password_screen.dart`. `ForgotPasswordViewModel` has `Command1<void, String> sendResetEmail`.
 
 ## Email verification
 
-Firebase Auth supports email verification. The auth repository sends the verification email and exposes whether the current user's email is verified.
+`sendEmailVerification` calls `user.sendEmailVerification()`. `AuthRepository` exposes:
 
-Then there are two pieces of UI:
+```dart
+bool get isEmailVerified => _user?.emailVerified ?? false;
+```
 
-1. A **verify email screen**, where a new user can see that they need to verify and request the email again.
-2. An **unverified banner** in the app, so a user with an unverified email is reminded without being blocked from everything.
+`verify_email` has `VerifyEmailViewModel` with three commands: `resendEmail`, `checkVerified` and `logout`. `checkVerified` calls `_firebaseAuth.currentUser?.reload()`. The screen shows either the verified message, or the instructions with "resend email" and "I have verified" buttons, plus a sign out button. The route is `Routes.verifyEmail`. An unverified banner in the app comes from the same commit.
 
-## Settings, change password, change email
+## Change password
 
-The settings screen (with its own ViewModel) opens from the groups list menu. Commit `c75ccc4` ("feat(settings): open settings from groups list menu"). The menu and settings screens fit the usual pattern: a View, a ViewModel with commands, and repository calls behind it.
+`auth_repository.dart` reauthenticates with the current password before calling `user.updatePassword(newPassword)`:
 
-From settings you can change your password and change your email. Each has its own repository method and screen. Changing email in Firebase Auth is a two-step thing (the request goes to the new address and usually needs confirmation), so the UI has to show that a request was sent rather than pretending the email changed instantly.
+```dart
+await _reauthenticate(
+  user: user,
+  email: email,
+  password: currentPassword,
+);
+await user.updatePassword(newPassword);
+```
 
-## Edit profile
+`ChangePasswordViewModel` has `Command1<void, (String, String)> changePassword`. The screen and route are in `lib/ui/auth/change_password/` and `Routes.changePassword`.
 
-The profile edit screen lets you change your name and your photo. The name and photo are the only two fields a client is allowed to write to `users/{userId}` in the rules. That is not a coincidence. The profile model and the rules were designed together: name is a string up to 100 characters, photo is a URL string.
+## Change email
 
-## The router bug
+Firebase Auth's `verifyBeforeUpdateEmail` sends a verification link to the new address. It also needs reauthentication:
 
-One fix from that day is worth remembering. Commit `f0daf46`: "fix(routing): refresh router only on sign-in state change".
+```dart
+await _reauthenticate(
+  user: user,
+  email: email,
+  password: currentPassword,
+);
+await user.verifyBeforeUpdateEmail(newEmail);
+```
 
-The router in Doinfine uses `go_router` with a redirect. There is a `_AuthRedirectListenable` that notifies the router when auth changes. The bug was that it was refreshing on every auth change, including things like email verification updates or profile changes. Refreshing the router on those events can kick the user out of a screen or re-run redirects for no reason.
+`ChangeEmailViewModel` keeps the requested address in `_pendingEmail` after a successful request and exposes `hasPendingEmail`. It also has a `logout` command and a `useDifferentEmail()` method that clears the pending address. The screen is in `lib/ui/auth/change_email/`.
 
-The fix: only notify when the signed-in state actually changes (signed in versus signed out). Small, but it stops a whole class of weird navigation bugs.
+## Edit profile and settings
 
-There is another fix in the same area that I covered in the analyzer post: reading a provider from context before an `await` instead of after. That is the kind of thing `flutter analyze` catches with `use_build_context_synchronously`.
+`EditProfileViewModel` takes both `AuthRepository` and `UserRepository`. The profile form writes `name` and `photoUrl`, which are the only fields the user rule allows on `users/{userId}`.
 
-## Onboarding guidance
+The settings screen is in `lib/ui/settings/`, opened from the groups list menu (commit `c75ccc4`). From settings you reach change password, change email, blocked users, reported posts and delete account. Routes are in `lib/routing/router.dart`.
 
-The onboarding flow creates a name, a group and an invite. On the 17th I added guidance and validation to those screens. That is mostly about telling the user what will happen and why, and stopping empty or too-long input before it hits Firestore and gets rejected by the rules.
+## The router fix
 
-The rules are the final word, but a form that lets you type a 150 character group name and then shows a generic error is a bad form. The client-side validation should mirror the rule (1 to 100 characters) so the error is clear and local.
+Commit `f0daf46`: `fix(routing): refresh router only on sign-in state change`. `go_router` uses `refreshListenable` to re-run redirects. Before the fix, every auth change refreshed the router, including email verification and profile updates. Now a small listenable checks `isSignedIn`:
 
-## The design pass
+```dart
+class _AuthRedirectListenable extends ChangeNotifier {
+  _AuthRedirectListenable(this._authRepository)
+    : _wasSignedIn = _authRepository.isSignedIn {
+    _authRepository.addListener(_onAuthChanged);
+  }
 
-The auth screens follow the "Tactile Minimal" design from `DESIGN.md`. The spec has a screen anatomy section for exactly these screens:
+  final AuthRepository _authRepository;
+  bool _wasSignedIn;
 
-- **Log in:** "Welcome back", email and password fields, "FORGOT PASSWORD?" on the label row, primary LOG IN, OR divider, secondary CREATE ACCOUNT.
-- **Create account:** "Create an account", email and password, primary CREATE ACCOUNT, secondary "Already have an account? Log In", legal text pinned to the bottom.
-- **Name:** "What should your friends call you?", a single input, CONTINUE pinned to the bottom.
-- **Name your group:** "Name your group", input with group icon, CREATE GROUP, text-only SKIP FOR NOW.
-- **Invite:** group name as the title, QR card, link row, SHARE LINK, COPY LINK, text-only DONE, GO TO FEED.
+  void _onAuthChanged() {
+    final signedIn = _authRepository.isSignedIn;
+    if (signedIn == _wasSignedIn) return;
+    _wasSignedIn = signedIn;
+    notifyListeners();
+  }
+}
+```
 
-The baseline structure for all of them: back button top-left, title block, form block, primary action pinned to the bottom above the safe area and keyboard.
+## Signup form
 
-The integration test opens the app on the login screen and looks for the text "Welcome back" and two text form fields, then signs in with the email and password. That is the same screen the design spec describes.
+`lib/ui/auth/signup/widgets/signup_screen.dart` validates email and requires a password of at least 6 characters:
 
-## What I learned
+```dart
+String? _validatePassword(String? value) {
+  if ((value ?? '').length < 6) {
+    return AppLocalization.of(context).passwordTooShort;
+  }
+  return null;
+}
+```
 
-Auth is not done when login works. It is done when a user can forget their password, verify their email, change their email, change their password and edit their profile, and when each of those has a clear loading and error state.
+The create account button is a `PrimaryButton` inside a `ListenableBuilder` on `createAccount`. It is disabled while `command.running` or while the terms checkbox is not ticked. On success, `_onCreateAccountResult` calls `context.go(Routes.onboardingName)`.
 
-The MVVM structure paid off here. Every one of these screens is a View plus a ViewModel with Commands, and the repository already knows how to talk to Firebase Auth. Adding a screen was mostly a matter of wiring, not inventing new architecture.
+Onboarding has three screens under `lib/ui/onboarding/`: `name`, `group` and `invite`. The name and group screens each have a form validator that stops empty input before it reaches Firestore.
 
-And the router fix taught me that auth events are not all equal. Only the sign-in state should change where you are in the app. Everything else is a detail inside the current screen.
+## Conclusion
+
+The account flows live in `lib/ui/auth/`, `lib/ui/profile/` and `lib/ui/settings/`, with `AuthRepository` methods for reset, verification, password change, email change and deletion. Each command shows its own loading and error state, and the router only refreshes when the signed-in state changes.
 
 Cheers!
