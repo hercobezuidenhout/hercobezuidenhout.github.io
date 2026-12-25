@@ -1,125 +1,202 @@
 ---
 layout: post
-title: "Building Doinfine: Cloud Functions for the Work Clients Must Not Do"
+title: "Building Doinfine: Four Cloud Functions for Server-Side Work"
 date: 2026-12-31
 categories: [doinfine]
 tags: [firebase, cloud-functions, typescript]
-excerpt: Four Cloud Functions do the work the app is not allowed to do: pay challenge fines, clean up user data, clean up invites and notify the waitlist owner.
+excerpt: The code and triggers of the four Cloud Functions in functions/src/index.ts: payChallengeFines, cleanupGroupInvites, cleanupUserData and notifyWaitlistSignup.
 ---
 
-There is a rule I set for myself early in Doinfine: the client is never trusted with anything that changes the meaning of the game or cleans up after other documents. Anything like that goes in a Cloud Function.
+All server-side work in Doinfine is in `functions/src/index.ts`. There are four functions and no callable functions. Every function is started by an Auth or Firestore trigger.
 
-By the end of the project, `functions/src/index.ts` had four functions. Each one exists because a security rule said no, or because a job needs to sweep across documents the user cannot see.
+`functions/package.json`:
 
-The functions run on Node 22 with `firebase-admin` 13 and `firebase-functions` 6, written in TypeScript and built with `tsc`. They use the Admin SDK, which bypasses Firestore and Storage rules completely. That is both their power and their danger. The rules do not protect you inside a function, so the logic has to be careful.
+```json
+{
+  "name": "functions",
+  "private": true,
+  "main": "lib/index.js",
+  "scripts": {
+    "build": "tsc",
+    "deploy": "firebase deploy --only functions"
+  },
+  "engines": {
+    "node": "22"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}
+```
 
-## `payChallengeFines`: the core game rule
+Build and deploy:
 
-This is the function the whole challenge feature hangs on.
+```sh
+npm --prefix functions install
+npm --prefix functions run build
+firebase deploy --only functions
+```
 
-The idea of the game: you get fined. To clear a fine, someone has to approve it (a group member taps approve). Then you post a challenge, a piece of proof like a photo after a run, and another group member witnesses it. When that happens, your oldest approved unpaid fines get paid, up to the value of the challenge.
+The functions use the Admin SDK, which bypasses Firestore and Storage rules.
 
-The client cannot be allowed to mark its own fines as paid. So `metadata.paidBy` and `metadata.paidFineIds` are blocked in the rules, and this function sets them.
+## payChallengeFines
 
-It is a Firestore `onUpdate` trigger on `groups/{groupId}/posts/{postId}`. It runs on every update of every post, so the first job is to exit quickly for the 99% of updates that are not interesting:
+Trigger: `onUpdate` on `groups/{groupId}/posts/{postId}`. When a challenge post gets its first witness, this function marks the poster's oldest approved unpaid fines as paid, up to the challenge value.
 
-- If `after.type` is not `challenge`, return.
-- Compare `metadata.witnessedBy` before and after. If no new witness was added, return.
-- If `beforeWitnessed.length > 0`, return. This means only the **first** witness counts. Later witnesses do not pay fines again.
-- Read the poster (`issuedBy`) and the challenge value (`challengeValue`). If either is missing or the value is zero, return.
-
-Then it finds the fines to pay. It queries the group's posts where `type == "fine"` and `metadata.issuedTo == poster`. In code it filters to unpaid approved fines:
+It exits early for most updates:
 
 ```ts
-function isUnpaidApprovedFine(data) {
+const before = change.before.data();
+const after = change.after.data();
+if (!before || !after) return;
+if (after.type !== "challenge") return;
+
+const beforeWitnessed = asStringList(beforeMeta.witnessedBy);
+const afterWitnessed = asStringList(afterMeta.witnessedBy);
+const hasNewWitness = afterWitnessed.some(
+  (id) => !beforeWitnessed.includes(id),
+);
+if (!hasNewWitness) return;
+if (beforeWitnessed.length > 0) return;
+```
+
+`beforeWitnessed.length > 0` means only the first witness pays fines. Then it reads the poster (`after.issuedBy`) and the challenge value. The query:
+
+```ts
+const finesSnapshot = await posts
+  .where("type", "==", "fine")
+  .where("metadata.issuedTo", "==", poster)
+  .get();
+const candidates = finesSnapshot.docs
+  .filter((doc) => isUnpaidApprovedFine(doc.data()))
+  .sort(
+    (a, b) => createdAtMillis(a.data()) - createdAtMillis(b.data()),
+  )
+  .slice(0, value);
+```
+
+The filter:
+
+```ts
+function isUnpaidApprovedFine(data: Record<string, unknown> | undefined) {
   if (!data || data.type !== "fine") return false;
-  const metadata = data.metadata;
+  const metadata = data.metadata as Record<string, unknown> | undefined;
   if (!metadata) return false;
   if (metadata.paidBy != null) return false;
   return asStringList(metadata.approvedBy).length > 0;
 }
 ```
 
-So a fine counts only if it is unpaid and at least one person approved it. The candidates are sorted by `createdAt` ascending, oldest first, and sliced to the challenge value. So a challenge worth 2 clears your two oldest approved fines and leaves the rest.
+The payment runs in a transaction. Inside it the function reads the challenge and each candidate fine again, checks `isUnpaidApprovedFine` again, sets `metadata.paidBy` to the poster on each fine, and appends the paid ids to `metadata.paidFineIds` on the challenge post:
 
-The payment happens in a Firestore transaction. Inside it, the function reads the challenge again (it might have changed since the trigger fired) and reads each candidate fine again, checks `isUnpaidApprovedFine` once more, and only then sets `metadata.paidBy` to the poster on each fine. It adds the paid fine ids to `metadata.paidFineIds` on the challenge post so the UI can show "Paid 2 of 2 fines".
+```ts
+await db.runTransaction(async (transaction) => {
+  const latestChallenge = await transaction.get(change.after.ref);
+  const fineSnaps = [];
+  for (const fine of candidates) {
+    fineSnaps.push(await transaction.get(fine.ref));
+  }
+  ...
+  for (const fine of fineSnaps) {
+    if (!isUnpaidApprovedFine(fine.data())) continue;
+    transaction.update(fine.ref, { "metadata.paidBy": poster });
+    paidNow.push(fine.id);
+  }
+  if (paidNow.length > 0) {
+    transaction.update(change.after.ref, {
+      "metadata.paidFineIds": [...paidFineIds, ...paidNow],
+    });
+  }
+});
+```
 
-Why the transaction? Because two witnesses could tap at nearly the same time, or a fine could be deleted between the query and the write. The transaction makes the payment atomic. And the double-check inside the transaction means a fine cannot be paid twice.
+`metadata.paidBy` and `metadata.paidFineIds` are blocked in the rules, so this function is the only writer.
 
-The finer details also matter. A fine that is not approved is skipped even if it is older. The test in the integration suite proves this with four seeded fines: an unapproved oldest fine, two approved fines, and one newer approved fine. After a witness, the two approved ones are paid, the unapproved oldest is skipped and the newer approved one stays unpaid.
+## cleanupGroupInvites
 
-## `cleanupGroupInvites`: deleting invites on the server
+Trigger: `onDelete` on `groups/{groupId}`. It queries `invites` where `groupId` equals the deleted group id and deletes them:
 
-When a group is deleted, its invites need to go. The rules deny client deletes on invites, so this is a Firestore `onDelete` trigger on `groups/{groupId}`.
+```ts
+export const cleanupGroupInvites = functions.firestore
+  .document("groups/{groupId}")
+  .onDelete(async (_snapshot, context) => {
+    const db = getFirestore();
+    const deleted = await deleteInvites(db, "groupId", context.params.groupId);
+    functions.logger.info("Group invites deleted", {
+      groupId: context.params.groupId,
+      invites: deleted,
+    });
+  });
+```
 
-It calls a small helper `deleteInvites(db, "groupId", groupId)` which queries all invites with that group id and deletes them in batches. The client still deletes the group document itself, its members, its posts and its Storage files. It just no longer touches invites.
+The client still deletes the group doc, its member docs and post docs.
 
-This is the smallest function, but it changed the deploy order: functions must go out before the rules, or a client could delete a group before the cleanup function exists and the invites would be orphaned forever.
+## cleanupUserData
 
-## `cleanupUserData`: deleting a user, everywhere
+Trigger: `auth.user().onDelete`, with a 540 second timeout and `failurePolicy: true`:
 
-Apple and Google both require account deletion, and "delete account" is never a single delete. In Doinfine, a user's data lives in a lot of places:
+```ts
+export const cleanupUserData = functions
+  .runWith({ failurePolicy: true, timeoutSeconds: 540 })
+  .auth.user()
+  .onDelete(async (user) => {
+```
 
-- the `users/{uid}` document
-- the `users/{uid}/blocked` subcollection (the user's own block list)
-- profile files at `users/{uid}/`
-- the user's membership documents in every group
-- posts the user created, was fined in, approved, or witnessed
-- reports the user made on posts
-- invites the user created
-- other users' `blocked` subcollections that contain this user
+What it deletes, in order:
 
-This function is an Auth `onDelete` trigger. It runs with a long timeout (540 seconds) and `failurePolicy: true` so it retries if something fails.
+1. The user's own `users/{uid}/blocked` docs, the `users/{uid}` doc, and the Storage prefix `users/{uid}/`.
+2. For each membership from `collectionGroup("members").where("userId", "==", uid)`:
+   - If other members remain: delete posts where `issuedBy`, `metadata.issuedTo` or `metadata.paidBy` is this uid (and their media files), remove the uid from `metadata.approvedBy` and `metadata.witnessedBy` on the remaining posts with `FieldValue.arrayRemove`, and delete the membership doc.
+   - If no other members remain: `deleteGroup` deletes the Storage prefix `groups/{groupId}/`, the invites, the other member docs, the posts and the group doc.
+3. Delete `users/{otherUid}/blocked/{uid}` for every user doc.
+4. For posts where `reportedBy` contains the uid, remove the user's report entry, remove the uid from `reportedBy`, and set `reported` to `reportedBy.length > 0`.
+5. Delete invites where `createdBy` equals the uid.
 
-The order of work:
+Batches are 450 deletes per commit:
 
-1. Delete the user's own `blocked` documents and the `users/{uid}` document, then delete the Storage prefix `users/{uid}/`.
-2. Find all memberships with a collection group query where `userId == uid`.
-3. For each membership:
-   - If the group has other members, delete the user's posts in that group and remove the user from `approvedBy` and `witnessedBy` lists on other posts. The function queries posts by `issuedBy`, `metadata.issuedTo`, `metadata.paidBy`, deletes those (and their media files first), and then removes the uid from `metadata.approvedBy` and `metadata.witnessedBy` on the rest.
-   - If the user is the last member, delete the whole group: Storage prefix `groups/{groupId}/`, the invites, the other member documents, the posts and the group document itself.
-4. Remove the user's uid from every other user's `blocked` subcollection.
-5. Remove the user from the `reportedBy` and `reports` lists on posts they reported, and set `reported` to true only if someone else still reports the post.
-6. Delete invites the user created.
+```ts
+async function deleteDocs(db: Firestore, refs: DocumentReference[]) {
+  for (let i = 0; i < refs.length; i += 450) {
+    const batch = db.batch();
+    for (const ref of refs.slice(i, i + 450)) {
+      batch.delete(ref);
+    }
+    await batch.commit();
+  }
+}
+```
 
-Each step is wrapped so a failure in one group does not stop the rest. The errors are collected, logged with context, and if any errors remain at the end the function throws one summary error so the retry policy sees it.
+Storage deletes use `bucket.getFiles({ prefix })` and `file.delete({ ignoreNotFound: true })`, so a retry does not fail on a missing file. Each group is wrapped in try/catch, errors are collected, and at the end the function throws:
 
-Two things I liked about writing this. First, the cleanup removes the user from other people's block lists, which the app can never do, because the rules only allow you to edit your own `blocked` subcollection. Only the server can reach into someone else's subcollection. Second, the function still checks the old `blockedUsers` array on user documents so old data gets cleaned up too.
+```ts
+throw new Error(`Cleanup failed for ${errors.length} step(s): ${details}`);
+```
 
-Deleting documents happens in chunks of 450 per batch. Firestore has a write limit per batch, and user data can include many posts. 450 is safely under the 500 limit.
+The retry policy then runs the function again.
 
-## `notifyWaitlistSignup`: an email when someone joins the waitlist
+## notifyWaitlistSignup
 
-The public landing page has a waitlist form. When someone submits their email, the browser writes a document to `waitlist/{emailHash}`, and that triggers this function.
+Trigger: `onCreate` on `waitlist/{emailHash}`, with two secrets:
 
-It needs two secrets: `RESEND_API_KEY` and `WAITLIST_NOTIFY_EMAIL`, configured through Firebase Functions secrets. The function reads the new document, builds a short email with the signup time and source, and calls Resend's API to send it to my inbox.
+```ts
+export const notifyWaitlistSignup = functions
+  .runWith({
+    secrets: ["RESEND_API_KEY", "WAITLIST_NOTIFY_EMAIL"],
+    failurePolicy: true,
+  })
+  .firestore.document("waitlist/{emailHash}")
+  .onCreate(async (snapshot) => {
+```
 
-If the secrets are missing it throws, and with `failurePolicy: true` it will retry. If the API call fails it reads the response body and throws with the status so the logs show why.
+It reads `RESEND_API_KEY` and `WAITLIST_NOTIFY_EMAIL` from `process.env`, throws `Waitlist notification email is not configured` if either is missing, then posts to `https://api.resend.com/emails` with the email, join time and source. A non-OK response throws `Waitlist notification failed (<status>): <body>`.
 
-This is the only function that talks to the outside world. It runs with `onCreate` on `waitlist/{emailHash}`.
+## Conclusion
 
-## Shared helpers
-
-A few small helpers carry a lot of weight:
-
-- `deleteDocs(db, refs)` batches deletes in groups of 450.
-- `deleteStoragePrefix(prefix)` lists all files under a prefix and deletes them, ignoring not-found errors.
-- `deleteInvites(db, field, value)` queries invites by `groupId` or `createdBy` and deletes them.
-- `deleteGroup(db, groupRef, membershipRef)` handles the last-member case.
-- `cleanupGroupPosts(db, groupRef, uid)` handles the remaining-members case.
-
-Nothing in the app calls these functions directly. There are no callable functions. Every function is triggered by Firestore, Auth or nothing at all. That means the app does not need to know the function URLs, and a malicious client cannot invoke them with bad arguments. The only way to trigger them is to do the thing that is already allowed by the rules.
-
-## What I learned about Cloud Functions
-
-The Admin SDK does not care about your rules. That is what makes it useful and what makes it dangerous. Write the function as if the trigger data could be anything.
-
-Do the cheap checks first. `payChallengeFines` fires on every post update in every group, and almost all of those return on line two.
-
-Use transactions when the decision depends on data that can change between the query and the write. The witness payment is the obvious case.
-
-And keep cleanup idempotent. The retry policy may run a function twice after a partial failure. Deleting a document that is already gone should not throw.
-
-That is the whole server side of Doinfine. Four functions, a few helpers, and a lot of trust placed in Firestore triggers.
+Four triggers cover the game logic, invite cleanup, account cleanup and the waitlist email. Keep the cheap checks first, use a transaction when data can change between read and write, and make cleanup safe to run twice.
 
 Cheers!
