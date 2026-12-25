@@ -1,73 +1,132 @@
 ---
 layout: post
-title: "Building Doinfine: Firestore and Storage Rules That Deny by Default"
+title: "Building Doinfine: Firestore and Storage Security Rules"
 date: 2026-12-30
 categories: [doinfine]
 tags: [firebase, firestore, storage, security]
-excerpt: The old starter rules were open to any signed-in user and expired on 31 December 2026. I replaced them with rules that start from nothing and allow only what the app needs.
+excerpt: The Firestore rules in firestore.rules and the Storage rules in storage.rules, what each collection allows, and the deploy order.
 ---
 
-When a Firebase project is new, the console gives you starter rules. They usually look something like this:
+The starter Firestore rules had a catch-all rule and an expiry date of 31 December 2026. On 18 December I replaced them. Commit `b3af966`: `feat(security): restrict Firestore and Storage to group members`. Commit `d12f638` added `docs/SECURITY_RULES.md`.
+
+The rule set denies by default. Any path without a rule is denied.
+
+Each collection in this post is in `firestore.rules`. The Storage rules are in `storage.rules`. Deploy from the repo root:
+
+```sh
+firebase deploy --only functions
+firebase deploy --only firestore:rules,storage
+```
+
+Deploy the functions before the rules. `cleanupGroupInvites` must exist before clients can delete groups (see the rule fixes post).
+
+## The helpers
+
+At the top of `firestore.rules`:
 
 ```
-match /{document=**} {
-  allow read, write: if request.auth != null;
+function isSignedIn() {
+  return request.auth != null;
+}
+
+function uid() {
+  return request.auth.uid;
+}
+
+function validUserName(name) {
+  return name is string && name.size() > 0 && name.size() <= 100;
+}
+
+function validGroup(data) {
+  return data.keys().hasOnly(['name', 'photoUrl'])
+    && validUserName(data.get('name', ''))
+    && (data.get('photoUrl', null) == null || data.photoUrl is string);
 }
 ```
 
-Any signed-in user can read and write anything. For a prototype on a laptop that is fine. For an app that is about to be installed by real people, it is a hole the size of a house. My starter rules also had an expiry date: 31 December 2026. So on the 18th of December I sat down, deleted the catch-all rule, and wrote rules from scratch with one principle:
+The invite check:
 
-**Deny everything by default. Allow only what the app actually does.**
+```
+function isUsableInvite(inviteId, groupId) {
+  return exists(/databases/$(database)/documents/invites/$(inviteId))
+    && get(/databases/$(database)/documents/invites/$(inviteId)).data.groupId == groupId
+    && get(/databases/$(database)/documents/invites/$(inviteId)).data.get('revokedAt', null) == null
+    && (get(/databases/$(database)/documents/invites/$(inviteId)).data.get('expiresAt', null) == null
+      || get(/databases/$(database)/documents/invites/$(inviteId)).data.get('expiresAt', null) > request.time);
+}
+```
 
-The full write-up lives in `docs/SECURITY_RULES.md` in the repo. This post is the story and the reasoning behind the main rules.
+## users
 
-## The principles
+```
+match /users/{userId} {
+  allow read: if isSignedIn();
+  allow create: if isSignedIn()
+    && uid() == userId
+    && request.resource.data.keys().hasOnly(['name', 'photoUrl'])
+    && validUserFields(request.resource.data);
+  allow update: if isSignedIn()
+    && uid() == userId
+    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'photoUrl'])
+    && validUserFields(request.resource.data);
 
-Before writing a single rule, I wrote down four sentences:
+  match /blocked/{blockedUserId} {
+    allow read, delete: if isSignedIn() && uid() == userId;
+    allow create, update: if isSignedIn()
+      && uid() == userId
+      && request.resource.data.keys().hasOnly(['userId', 'reason', 'createdAt'])
+      && request.resource.data.get('userId', null) == blockedUserId
+      && request.resource.data.get('reason', null) is string
+      && request.resource.data.get('reason', '').size() <= 1000
+      && request.resource.data.get('createdAt', null) is timestamp;
+  }
+}
+```
 
-- All access needs a signed-in user.
-- A user can only touch their own data or groups they are a member of.
-- A group owner manages the group, its members and its posts.
-- The server (Cloud Functions with the Admin SDK) does cleanup work. It bypasses rules.
+Users can read each other's names. Only the owner writes `name` and `photoUrl`. Delete is denied; `cleanupUserData` deletes the document.
 
-That last one is important. Rules cannot list or delete documents in a query they are not part of. Anything that needs to sweep across documents belongs in a Cloud Function.
+## groups
 
-## Firestore rules
+```
+match /groups/{groupId} {
+  allow read: if isMember(groupId);
+  allow create: if isSignedIn() && validGroup(request.resource.data);
+  allow update: if isOwner(groupId)
+    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'photoUrl'])
+    && validGroup(request.resource.data);
+  allow delete: if isOwner(groupId);
+```
 
-The Firestore rules live in `firestore.rules`. Once the catch-all is gone, any path you do not list is simply denied. Here is what each collection allows.
+## members
 
-### `users/{userId}`
+```
+match /members/{memberId} {
+  allow get: if isSignedIn() && memberId == uid();
+  allow read: if isMember(groupId);
+  allow create: if isSignedIn()
+    && memberId == uid()
+    && request.resource.data.get('userId', null) == uid()
+    && request.resource.data.keys().hasOnly(['userId', 'role', 'inviteId', 'joinedAt'])
+    && request.resource.data.get('joinedAt', null) == request.time
+    && (
+      (request.resource.data.get('role', null) == 'owner'
+        && request.resource.data.get('inviteId', null) == null
+        && !exists(/databases/$(database)/documents/groups/$(groupId)))
+      || (request.resource.data.get('role', null) == 'member'
+        && request.resource.data.get('inviteId', null) is string
+        && isUsableInvite(request.resource.data.inviteId, groupId))
+    );
+  allow update: if isOwner(groupId)
+    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role'])
+    && request.resource.data.get('role', null) in ['owner', 'member'];
+  allow delete: if isOwner(groupId)
+    && (resource.data.get('role', null) != 'owner' || memberId == uid());
+}
+```
 
-Any signed-in user can read a user document. That is needed so members of a group can show each other's names.
+The owner doc is allowed only when the group does not exist yet, which is the create-group batch. A member doc needs a usable invite for that group. `allow get` on the caller's own member id lets the join flow check membership before joining; this line came from commit `30ef519`.
 
-Create and update are only for the owner, and only `name` and `photoUrl` are allowed. The `name` must be a string of at most 100 characters. Nothing else can be written. Delete is denied completely, because `cleanupUserData` deletes the document on account deletion.
-
-The blocked list used to be a `blockedUsers` array on this document. The new rules do not allow writing it at all, and the app no longer reads it. More on that in its own post.
-
-### `groups/{groupId}`
-
-Read requires membership. Create is allowed for any signed-in user, but only `name` and `photoUrl` are allowed, with the name between 1 and 100 characters. Update and delete are for the group owner only.
-
-### `groups/{groupId}/members/{memberId}`
-
-This is the interesting one.
-
-A signed-in user can `get` their own member document, even when it does not exist yet. That is a small change I made later, in commit `30ef519`, because the invite flow checks membership before joining and it needs a clean "not a member" answer rather than a permission error.
-
-Reading the full member list needs membership.
-
-Creating a member document is strict. The document id must be the caller's user id, `userId` must equal the caller's user id, only `userId`, `role`, `inviteId` and `joinedAt` are allowed, and `joinedAt` must equal `request.time`.
-
-Then there are two cases:
-
-- **The owner document.** `role` must be `owner`, `inviteId` must be null, and the group document must not exist yet. This is the create-group batch. The group and its first owner member are written in one batch, so the owner document is created just before the group exists.
-- **A member document.** `role` must be `member`, `inviteId` must be a string that points to an invite for this group that is not revoked and not expired. This is the join-by-invite flow.
-
-So nobody can add themselves as owner of an existing group. There is a rules test for exactly that.
-
-Updating a member is for the owner only, and the only thing that can change is `role`, to `owner` or `member`. That is transfer ownership. Deleting is for the owner, but another owner document can only be deleted by that owner, so the group delete works and the owner cannot delete another user's owner document.
-
-One more thing was needed for the group list: a collection group query over `members` where `userId == uid`. Collection group queries need their own rule with a wildcard:
+`getUserGroups` in `group_repository_firebase.dart` uses `collectionGroup('members').where('userId', isEqualTo: userId)`. Collection group queries need their own rule:
 
 ```
 match /{path=**}/members/{memberId} {
@@ -75,28 +134,59 @@ match /{path=**}/members/{memberId} {
 }
 ```
 
-### `groups/{groupId}/posts/{postId}`
+## posts
 
-Read is for group members. There is also a second read path for reported posts, covered below.
+Reading posts requires membership. Create checks the fields and the type-specific metadata. Updates are restricted to five actions, each with a helper function:
 
-Create is for members, with a long list of checks. `issuedBy` must be the caller. `createdAt` must be `request.time`. `description` is a string from 1 to 1000 characters. `media` is a list of at most 5 items. And then:
+- `approvesFine()`: adds the caller to `metadata.approvedBy`; the caller is not `issuedTo`.
+- `unapprovesFine()`: removes the caller from `metadata.approvedBy`; the caller must be in the old list, and the new list is the old list minus one entry.
+- `witnessesChallenge()`: adds the caller to `metadata.witnessedBy`; the caller is not `issuedBy`.
+- `reportsPost()`: sets `reported` to true, appends the caller to `reportedBy`, appends one report map with `userId`, `reason` and `createdAt`.
+- `unreportsPost()`: removes the caller from `reportedBy`, removes one report entry, and sets `reported` to `(newReportedBy.size() > 0)`.
 
-- For a **fine**: `metadata` may only have `issuedTo`, `paidBy` and `approvedBy`. `issuedTo` must be another member of the group (not yourself). `paidBy` must be null and `approvedBy` must be empty.
-- For a **challenge**: media must not be empty, and `metadata` may only have `challengeId`, `challengeDescription`, `challengeValue`, `witnessedBy` and `paidFineIds`. The description and value must match the `challenges/{challengeId}` document. `witnessedBy` and `paidFineIds` must be empty.
+One example, `reportsPost()`:
 
-Updates are the clever part. A post is not generally editable. A client update is allowed only if it matches one of five actions, and each action has its own function in the rules:
+```
+function reportsPost() {
+  let oldReportedBy = resource.data.get('reportedBy', []);
+  let oldReports = resource.data.get('reports', []);
+  let newReportedBy = request.resource.data.get('reportedBy', []);
+  let newReports = request.resource.data.get('reports', []);
+  let lastReport = newReports[newReports.size() - 1];
+  return changedKeys().hasOnly(['reported', 'reportedBy', 'reports'])
+    && request.resource.data.get('reported', false) == true
+    && !(uid() in oldReportedBy)
+    && newReportedBy == oldReportedBy + [uid()]
+    && newReports.size() == oldReports.size() + 1
+    && newReports.hasAll(oldReports)
+    && lastReport is map
+    && lastReport.get('userId', null) == uid()
+    && lastReport.get('reason', null) is string
+    && lastReport.get('reason', '').size() > 0
+    && lastReport.get('reason', '').size() <= 1000
+    && lastReport.get('createdAt', null) is timestamp;
+}
+```
 
-- **Approve a fine**: adds the caller to `metadata.approvedBy`. The caller must not be the person fined.
-- **Unapprove a fine**: removes the caller from `metadata.approvedBy`. Only works on a fine. Witnessed challenges cannot be changed.
-- **Witness a challenge**: adds the caller to `metadata.witnessedBy`. The caller must not be the person who posted the challenge.
-- **Report a post**: sets `reported` to true, adds the caller to `reportedBy`, adds one report entry with `userId`, `reason` and a timestamp. The caller cannot report twice.
-- **Unreport a post**: removes the caller from `reportedBy`, removes one report entry, and sets `reported` to true only if `reportedBy` is not empty.
+The update rule is:
 
-`metadata.paidBy`, `metadata.paidFineIds` and every other field cannot be changed by a client. The `payChallengeFines` Cloud Function sets them, and the Admin SDK does not care about rules.
+```
+allow update: if isSignedIn()
+  && isMember(groupId)
+  && (
+    approvesFine()
+    || unapprovesFine()
+    || witnessesChallenge()
+    || reportsPost()
+    || unreportsPost()
+  );
+allow delete: if isSignedIn()
+  && (resource.data.get('issuedBy', null) == uid() || isOwner(groupId));
+```
 
-Deleting a post is allowed for the post author or the group owner.
+`metadata.paidBy`, `metadata.paidFineIds` and the other fields cannot be changed by a client. The `payChallengeFines` function sets them.
 
-The reported posts rule uses `reportedBy.hasAny([uid])` on a wildcard match:
+The reported posts screen uses `collectionGroup('posts').where('reportedBy', arrayContainsAny: [userId])`. It has its own wildcard read rule:
 
 ```
 match /{path=**}/posts/{postId} {
@@ -105,69 +195,81 @@ match /{path=**}/posts/{postId} {
 }
 ```
 
-It uses `hasAny` so Firestore can prove that the collection group query with `array-contains-any` is allowed. That query also needs the index on `posts.reportedBy`.
-
-### `invites/{inviteId}`
-
-Get by id is allowed for any signed-in user. List is not. Create is for group members, with the allowed fields and checks I described in the data model post. Update and delete are denied. The Cloud Functions do the deleting.
-
-### `challenges/{challengeId}`
-
-Read for signed-in users. Write denied.
-
-### Anything else
-
-Denied by default. There is no catch-all.
+`hasAny([uid])` lets Firestore prove the `array-contains-any` query.
 
 ## Storage rules
 
-Storage has the same idea, but paths map to files rather than documents. The rules are in `storage.rules`.
-
-Storage rules can also read Firestore. That is how they check group membership:
+Storage rules can read Firestore documents. The membership check in `storage.rules`:
 
 ```
 function isMember(groupId) {
   return isSignedIn()
     && firestore.exists(/databases/(default)/documents/groups/$(groupId)/members/$(uid()));
 }
-```
 
-This needs the cross-service IAM role during deploy. The Firebase CLI asked for it on the first deploy and could grant it.
+function isOwner(groupId) {
+  return isMember(groupId)
+    && firestore.get(/databases/(default)/documents/groups/$(groupId)/members/$(uid())).data.role == 'owner';
+}
+```
 
 The file rules:
 
-- **`users/{userId}/{fileName}`**: the file name must be `profile` with an optional extension. Any signed-in user can read it. Only the owner can write it. It must be an image and at most 5 MB.
-- **`groups/{groupId}/{fileName}`**: the file name must be `picture` with an optional extension. Any signed-in user can read it (group pictures show in places before you are a member). Only the owner can write it. Image, at most 5 MB.
-- **`groups/{groupId}/posts/{postId}/{fileName}`**: the file name must be a number like `0.jpg` or `12.mp4`, checked with `^[0-9]{1,2}(\.[A-Za-z0-9]+)?$`. Group members can read and write. Images may be at most 10 MB, videos at most 100 MB. Deletes are for the group owner only.
-- **Anything under `groups/{groupId}`**: the group owner can delete any file.
+```
+match /users/{userId}/{fileName} {
+  allow read: if isSignedIn();
+  allow write: if isSignedIn()
+    && uid() == userId
+    && fileName.matches('^profile(\\.[A-Za-z0-9]+)?$')
+    && request.resource.size <= 5 * 1024 * 1024
+    && request.resource.contentType.matches('image/.*');
+}
 
-The reason for the 100 MB video limit is simple: video files from phone cameras are big. Compression is planned for later, and once media is compressed the limits can be lowered to match the compressed output. For now the rules enforce real numbers instead of nothing.
+match /groups/{groupId}/{fileName} {
+  allow read: if isSignedIn();
+  allow write: if isOwner(groupId)
+    && fileName.matches('^picture(\\.[A-Za-z0-9]+)?$')
+    && request.resource.size <= 5 * 1024 * 1024
+    && request.resource.contentType.matches('image/.*');
+}
 
-## A known limit I found
+match /groups/{groupId}/posts/{postId}/{fileName} {
+  allow read: if isMember(groupId);
+  allow write: if isMember(groupId)
+    && fileName.matches('^[0-9]{1,2}(\\.[A-Za-z0-9]+)?$')
+    && (
+      (request.resource.contentType.matches('image/.*')
+        && request.resource.size <= 10 * 1024 * 1024)
+      || (request.resource.contentType.matches('video/.*')
+        && request.resource.size <= 100 * 1024 * 1024)
+    );
+  allow delete: if isOwner(groupId);
+}
 
-A Firebase download URL contains an access token. Anyone with the URL can read the file, even after the rules change. For profile and group pictures I save the URL in Firestore and show it with `Image.network`, so those are readable by URL. Post media is different: I call `getDownloadURL` on demand, so the rules are checked each time. I wrote this limit down in the docs so I would not forget it.
+match /groups/{groupId}/{allPaths=**} {
+  allow delete: if isOwner(groupId);
+}
+```
+
+The limits are: profile and group pictures 5 MB, post images 10 MB, post videos 100 MB. Post file names are an index and an extension, for example `0.jpg`.
+
+The first Storage deploy needs the cross-service IAM role so the rules can call `firestore.exists`. The Firebase CLI prompts for it.
+
+## A known limit
+
+A download URL contains an access token. Anyone with the URL can read the file. Profile and group picture URLs are saved in Firestore and shown with `Image.network`, so they are readable by URL. Post media calls `getDownloadURL` on demand, so the rules are checked each time. This is written down in `docs/SECURITY_RULES.md`.
 
 ## Deploy order
 
-Rules, functions and data are coupled. The deploy order in the docs:
+From `docs/SECURITY_RULES.md`:
 
-1. Deploy the Cloud Functions first (`firebase deploy --only functions`), so `cleanupGroupInvites` exists before clients delete groups.
-2. Deploy the rules.
-3. Run the migration for old blocked users data.
-4. Deploy the updated app.
+1. `firebase deploy --only functions`
+2. `firebase deploy --only firestore:rules,storage`
+3. Migrate old `blockedUsers` data into the `blocked` subcollection and remove the field.
+4. Deploy the app.
 
-If you deploy rules before the functions, clients start deleting groups and the invites stay behind. If you deploy the app before the rules, the app still tries to delete invites and gets permission errors. Order matters.
+## Conclusion
 
-## The migration
-
-Old user documents could still hold a `blockedUsers` array. The new rules block writes to that field, but reads still return it. So before or right after the deploy I moved any existing entries into `users/{userId}/blocked/{blockedUserId}` documents and removed the old field. `cleanupUserData` also scans the old field, so old documents still get cleaned up when a user deletes their account.
-
-## What I learned
-
-Rules are not documentation. They are the actual API of your database. Writing them forced me to look at every field the app writes and ask whether a user should be allowed to write it at all.
-
-Deny by default felt uncomfortable for about an hour. After that it was the easiest part of the whole app to reason about.
-
-And tests made it possible to sleep at night. Which is the next post.
+The rules live in `firestore.rules` and `storage.rules`, and anything not listed is denied. The rules are covered by 18 emulator tests, which is the next post.
 
 Cheers!
